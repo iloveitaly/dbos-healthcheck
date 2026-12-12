@@ -5,15 +5,15 @@
 
 # dbos-healthcheck
 
-Lightweight drop-in HTTP healthcheck server for standalone [DBOS](https://www.dbos.dev/) background workers (e.g. dedicated worker containers on Dokku, Docker, or Kubernetes).
+`dbos-healthcheck` provides an HTTP healthcheck server for standalone [DBOS](https://www.dbos.dev/) background workers, such as worker containers on Dokku, Docker, or Kubernetes.
 
-Uses Python's stdlib `http.server.ThreadingHTTPServer` on a daemon thread (default `0.0.0.0:9000/healthcheck`) and checks three layers on each probe:
+It runs Python's stdlib `http.server.ThreadingHTTPServer` on a daemon thread (listening on `0.0.0.0:9000/healthcheck` by default). On each request, it:
 
-1. **Graceful shutdown**: returns `503` immediately when `stop_event` is set or `DBOS.destroy()` begins draining.
-2. **DBOS runtime & background threads**: verifies DBOS is initialized, launched, and its background threads (notification listener, notifier when Postgres `LISTEN/NOTIFY` is enabled, queue manager, background jobs, scheduler, and background event loop) are alive.
-3. **System database reachability**: executes `DBOS.list_queues()` to verify Postgres and the DBOS system schema are reachable.
+1. Returns `503` immediately once `stop_event` is set or `DBOS.destroy()` begins draining.
+2. Checks that DBOS is initialized and launched, and that its background threads (notification listener, notifier when Postgres `LISTEN/NOTIFY` is enabled, queue manager, background jobs, scheduler, and background event loop) are still alive.
+3. Calls `DBOS.list_queues()` to confirm Postgres and the DBOS system schema are reachable.
 
-> Intended for dedicated standalone DBOS worker processes, not DBOS runtimes embedded inside an async web server.
+This package is meant for dedicated standalone DBOS worker processes. It does not support DBOS runtimes embedded inside an async web server.
 
 ## Installation
 
@@ -62,13 +62,13 @@ def run_worker() -> None:
 - `path`: HTTP endpoint path (default `"/healthcheck"`)
 - `health_check`: optional `Callable[[], HealthStatus]` to customize or extend the check
 
-Both `GET` and `HEAD` requests are supported:
+The server handles `GET` and `HEAD` requests:
 
 - Healthy: `200 OK` with `{"status": "ok"}`
 - Unhealthy: `503 Service Unavailable` with `{"status": "unhealthy", "reason": "..."}`
 - Other paths: `404 Not Found` with `{"status": "not_found"}`
 
-### Dokku `app.json` Example
+### Dokku `app.json` example
 
 ```json
 {
@@ -89,7 +89,7 @@ Both `GET` and `HEAD` requests are supported:
 }
 ```
 
-### Direct Health Check API
+### Direct health check API
 
 ```python
 from dbos_healthcheck import check_worker_health, is_worker_healthy
