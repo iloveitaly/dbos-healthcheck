@@ -1,8 +1,8 @@
 [project]
 name = "dbos-healthcheck"
 version = "0.1.0"
-description = ""
-keywords = []
+description = "Lightweight HTTP healthcheck server for standalone DBOS background workers"
+keywords = ["dbos", "healthcheck", "worker"]
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,7 +14,10 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
 ]
-dependencies = []
+dependencies = [
+    "dbos>=3.7.0",
+    "sqlalchemy>=2.0.43",
+]
 authors = [{ name = "Michael Bianco", email = "mike@mikebian.co" }]
 urls = { "Repository" = "https://github.com/iloveitaly/dbos-healthcheck" }
 
