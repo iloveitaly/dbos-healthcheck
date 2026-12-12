@@ -1,0 +1,52 @@
+[project]
+name = "dbos-healthcheck"
+version = "0.1.0"
+description = ""
+keywords = []
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
+dependencies = []
+authors = [{ name = "Michael Bianco", email = "mike@mikebian.co" }]
+urls = { "Repository" = "https://github.com/iloveitaly/dbos-healthcheck" }
+
+
+
+[build-system]
+# Upper bound tracks the next uv minor. Bump it when a new minor is released.
+requires = ["uv_build>=0.13.15,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# avoids the src/ directory structure
+module-root = ""
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ty>=1.4.0",
+    "ruff>=0.17.7",
+    "coverage>=7.18.0",
+    "pytest-cov>=7.1.0",
+    "covdefaults>=2.3.0",
+    "beautiful-traceback>=1.0.2",
+]
+
+[tool.pytest]
+addopts = ["--cov", "--cov-report=term-missing", "--cov-report=html:tmp/htmlcov"]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+plugins = ["covdefaults"]
+source = ["dbos_healthcheck"]
+
+[tool.coverage.report]
+fail_under = 50
