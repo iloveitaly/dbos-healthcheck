@@ -135,3 +135,10 @@ dmypy.json
 
 # i like having temporary files specified locally vs globally
 tmp/
+
+# START AI INSTRUCTION IGNORES
+/.cursor/rules/general.mdc
+/.cursor/rules/justfiles.mdc
+/.cursor/rules/mise.mdc
+/.cursor/rules/python.mdc
+# END AI INSTRUCTION IGNORES
