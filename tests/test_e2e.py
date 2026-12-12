@@ -87,7 +87,9 @@ def _resolve_postgres_url() -> str:
     if bool(os.environ.get("CI")):
         pytest.fail(f"Postgres is not reachable at {env_url}")
 
-    pytest.skip("Postgres is not reachable; run `just docker_up` to run Postgres E2E tests")
+    pytest.skip(
+        "Postgres is not reachable; run `just docker_up` to run Postgres E2E tests"
+    )
 
 
 def _drop_schema(database_url: str, schema: str) -> None:
