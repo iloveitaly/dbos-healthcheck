@@ -2,7 +2,6 @@
 python = "3.15"
 
 uv = "latest"
-direnv = "latest"
 gitleaks = "latest"
 "github:casey/just" = "latest"
 
@@ -11,8 +10,7 @@ gitleaks = "latest"
 
 [settings]
 python.uv_venv_auto = "create|source"
-# Linux and macOS only. Windows lock entries break direnv upgrades when the
-# release asset is renamed (direnv.windows-amd64 -> direnv.windows-amd64.exe).
+# Linux and macOS only; generated projects do not target Windows.
 lockfile_platforms = [
   "linux-x64",
   "linux-x64-musl",
@@ -21,3 +19,18 @@ lockfile_platforms = [
   "macos-x64",
   "macos-arm64",
 ]
+
+[env]
+LOG_LEVEL = "DEBUG"
+
+# postgres-env: orb hostnames for local postgres and redis.
+# an already-set host is kept, which is how CI pins localhost.
+# urls are applied after mise.local.toml so a host override is included.
+POSTGRES_USER = "root"
+POSTGRES_PASSWORD = "password"
+POSTGRES_DB = "development"
+DATABASE_HOST = { default = "postgres.{{ config_root | basename }}.orb.local" }
+REDIS_HOST = { default = "redis.{{ config_root | basename }}.orb.local" }
+DATABASE_URL = { default = "postgresql://{{env.POSTGRES_USER}}:{{env.POSTGRES_PASSWORD}}@{{env.DATABASE_HOST}}:5432/{{env.POSTGRES_DB}}", tools = true }
+REDIS_URL = { default = "redis://{{env.REDIS_HOST}}:6379/1", tools = true }
+# /postgres-env
