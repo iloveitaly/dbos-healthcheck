@@ -17,6 +17,8 @@ from dbos import DBOS, DBOSConfig
 
 from dbos_healthcheck import start_healthcheck_server
 
+LOCALHOST = "127.0.0.1"
+POLL_INTERVAL_SEC = 0.05
 QUEUE_NAME = "default"
 ECHO_WORKFLOW_NAME = "e2e.echo"
 SLOW_WORKFLOW_NAME = "e2e.slow"
@@ -30,18 +32,29 @@ def echo_workflow(value: str) -> str:
 
 
 @DBOS.workflow(name=SLOW_WORKFLOW_NAME)
-def slow_workflow(started_file: str, duration_sec: float) -> str:
-    Path(started_file).write_text("started")
+def slow_workflow(started_path: str, duration_sec: float) -> str:
+    Path(started_path).write_text("started")
     time.sleep(duration_sec)
     return "done"
 
 
-def _wait_for_gate_file(gate_path: Path, stop_event: threading.Event) -> None:
+def _should_abort_at_gate(gate_env_var: str, stop_event: threading.Event) -> bool:
+    "Return True if waiting on the gate path is interrupted by a shutdown signal"
+
+    gate_path_env = os.environ.get(gate_env_var)
+    if gate_path_env is None:
+        return False
+
+    gate_path = Path(gate_path_env)
     while not gate_path.exists() and not stop_event.is_set():
-        time.sleep(0.05)
+        time.sleep(POLL_INTERVAL_SEC)
+
+    return stop_event.is_set()
 
 
 def run_worker() -> None:
+    "Run the standalone DBOS worker until signaled to shut down"
+
     stop_event = threading.Event()
     ready_event = threading.Event()
 
@@ -54,39 +67,33 @@ def run_worker() -> None:
     system_database_url = os.environ["WORKER_DATABASE_URL"]
     schema = os.environ.get("WORKER_DBOS_SCHEMA", "dbos")
     app_name = os.environ.get("WORKER_APP_NAME", "dbos-healthcheck-e2e")
-    port_file = Path(os.environ["WORKER_PORT_FILE"])
-    gate_file_env = os.environ.get("WORKER_STARTUP_GATE_FILE")
-    ready_gate_file_env = os.environ.get("WORKER_READY_GATE_FILE")
+    port_path = Path(os.environ["WORKER_PORT_PATH"])
 
     with start_healthcheck_server(
         stop_event=stop_event,
         ready_event=ready_event,
-        host="127.0.0.1",
+        host=LOCALHOST,
         port=0,
     ) as server:
         # publish the OS-assigned port immediately so the test harness can probe startup 503s
-        port_file.write_text(str(server.port))
+        port_path.write_text(str(server.port))
 
-        if gate_file_env is not None:
-            _wait_for_gate_file(Path(gate_file_env), stop_event)
-            if stop_event.is_set():
-                return
+        if _should_abort_at_gate("WORKER_STARTUP_GATE_PATH", stop_event):
+            return
 
         config: DBOSConfig = {
             "name": app_name,
             "system_database_url": system_database_url,
             "dbos_system_schema": schema,
-            "notification_listener_polling_interval_sec": 0.05,
+            "notification_listener_polling_interval_sec": POLL_INTERVAL_SEC,
         }
         DBOS(config=config)
         DBOS.launch()
         try:
-            if ready_gate_file_env is not None:
-                _wait_for_gate_file(Path(ready_gate_file_env), stop_event)
-                if stop_event.is_set():
-                    return
+            if _should_abort_at_gate("WORKER_READY_GATE_PATH", stop_event):
+                return
 
-            DBOS.register_queue(QUEUE_NAME, polling_interval_sec=0.05)
+            DBOS.register_queue(QUEUE_NAME, polling_interval_sec=POLL_INTERVAL_SEC)
             ready_event.set()
             stop_event.wait()
         finally:

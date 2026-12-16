@@ -1,3 +1,5 @@
+"End-to-end Postgres and subprocess tests for standalone DBOS workers"
+
 import http.client
 import json
 import os
@@ -17,12 +19,20 @@ from dbos._dbos import _get_dbos_instance
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
-from dbos_healthcheck import HealthStatus, check_worker_health, start_healthcheck_server
+from dbos_healthcheck import (
+    DEFAULT_PATH,
+    HealthStatus,
+    check_worker_health,
+    start_healthcheck_server,
+)
+from dbos_healthcheck.check import NOTIFIER_THREAD_SUFFIX
 
 from tests.worker_app import ECHO_WORKFLOW_NAME, QUEUE_NAME, SLOW_WORKFLOW_NAME
 
+LOCALHOST = "127.0.0.1"
 DEFAULT_DATABASE_URL = "postgresql://root:password@localhost:5432/development"
 WORKER_SCRIPT_PATH = Path(__file__).resolve().parent / "worker_app.py"
+HTTP_REQUEST_TIMEOUT_SEC = 5.0
 HTTP_POLL_INTERVAL_SEC = 0.05
 STARTUP_TIMEOUT_SEC = 20.0
 SHUTDOWN_TIMEOUT_SEC = 15.0
@@ -37,13 +47,15 @@ def _to_sqlalchemy_url(database_url: str) -> str:
 
 
 def _can_connect_postgres(database_url: str) -> bool:
+    "Return True if a Postgres database URL responds to a trivial SELECT 1"
+
     engine = sa.create_engine(
         _to_sqlalchemy_url(database_url),
         connect_args={"connect_timeout": 2},
     )
     try:
         with engine.connect() as conn:
-            conn.execute(sa.text("SELECT 1"))
+            conn.execute(sa.select(sa.literal(1)))
         return True
     except SQLAlchemyError:
         return False
@@ -52,6 +64,8 @@ def _can_connect_postgres(database_url: str) -> bool:
 
 
 def _docker_compose_postgres_url(base_url: str) -> str | None:
+    "Resolve the mapped localhost port for the Docker Compose postgres service"
+
     result = subprocess.run(
         ["docker", "compose", "port", "postgres", "5432"],
         capture_output=True,
@@ -70,12 +84,14 @@ def _docker_compose_postgres_url(base_url: str) -> str | None:
         return None
 
     parsed = make_url(base_url)
-    return parsed.set(host="127.0.0.1", port=int(port_str)).render_as_string(
+    return parsed.set(host=LOCALHOST, port=int(port_str)).render_as_string(
         hide_password=False
     )
 
 
 def _resolve_postgres_url() -> str:
+    "Return a reachable Postgres URL from DATABASE_URL or Docker Compose"
+
     env_url = os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
     if _can_connect_postgres(env_url):
         return env_url
@@ -97,13 +113,15 @@ def _drop_schema(database_url: str, schema: str) -> None:
     engine = sa.create_engine(_to_sqlalchemy_url(database_url))
     try:
         with engine.begin() as conn:
-            conn.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            conn.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
     finally:
         engine.dispose()
 
 
-def _http_get(port: int, path: str = "/healthcheck") -> tuple[int, dict[str, str]]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+def _http_get(port: int, path: str = DEFAULT_PATH) -> tuple[int, dict[str, str]]:
+    "Perform an HTTP GET request against localhost and return status code and JSON fields"
+
+    conn = http.client.HTTPConnection(LOCALHOST, port, timeout=HTTP_REQUEST_TIMEOUT_SEC)
     try:
         conn.request("GET", path)
         response = conn.getresponse()
@@ -120,10 +138,12 @@ def _http_get(port: int, path: str = "/healthcheck") -> tuple[int, dict[str, str
 
 
 def _wait_for_port(
-    port_file: Path,
+    port_path: Path,
     proc: subprocess.Popen[str],
     timeout_sec: float = STARTUP_TIMEOUT_SEC,
 ) -> int:
+    "Poll until the spawned worker writes its bound HTTP port or exits"
+
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -133,22 +153,28 @@ def _wait_for_port(
                 f"stdout:\n{stdout}\nstderr:\n{stderr}"
             )
 
-        if port_file.exists():
-            content = port_file.read_text().strip()
-            if content.isdigit():
-                return int(content)
+        if not port_path.exists():
+            time.sleep(HTTP_POLL_INTERVAL_SEC)
+            continue
+
+        content = port_path.read_text().strip()
+        if content.isdigit():
+            return int(content)
 
         time.sleep(HTTP_POLL_INTERVAL_SEC)
 
-    pytest.fail(f"Timed out waiting for worker port file {port_file}")
+    pytest.fail(f"Timed out waiting for worker port path {port_path}")
 
 
 def _wait_for_status(
     port: int,
     expected_status: int,
     proc: subprocess.Popen[str] | None = None,
+    expected_reason: str | None = None,
     timeout_sec: float = STARTUP_TIMEOUT_SEC,
 ) -> dict[str, str]:
+    "Poll the HTTP healthcheck endpoint until the expected status and optional reason appear"
+
     deadline = time.monotonic() + timeout_sec
     last_result: tuple[int, dict[str, str]] | None = None
 
@@ -163,7 +189,10 @@ def _wait_for_status(
         try:
             status, body = _http_get(port)
             last_result = (status, body)
-            if status == expected_status:
+            matches_reason = (
+                expected_reason is None or body.get("reason") == expected_reason
+            )
+            if status == expected_status and matches_reason:
                 return body
         except OSError:
             pass
@@ -175,15 +204,12 @@ def _wait_for_status(
     )
 
 
-def _wait_for_file(path: Path, timeout_sec: float = STARTUP_TIMEOUT_SEC) -> None:
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
-        if path.exists():
-            return
+def _set_optional_path_env(env: dict[str, str], key: str, path: Path | None) -> None:
+    if path is None:
+        env.pop(key, None)
+        return
 
-        time.sleep(HTTP_POLL_INTERVAL_SEC)
-
-    pytest.fail(f"Timed out waiting for file {path}")
+    env[key] = str(path)
 
 
 def _spawn_worker(
@@ -191,24 +217,19 @@ def _spawn_worker(
     database_url: str,
     schema: str,
     app_name: str,
-    port_file: Path,
-    gate_file: Path | None = None,
-    ready_gate_file: Path | None = None,
+    port_path: Path,
+    gate_path: Path | None = None,
+    ready_gate_path: Path | None = None,
 ) -> subprocess.Popen[str]:
-    env = dict(os.environ)
+    "Start the standalone worker subprocess configured with test environment variables"
+
+    env = os.environ.copy()
     env["WORKER_DATABASE_URL"] = database_url
     env["WORKER_DBOS_SCHEMA"] = schema
     env["WORKER_APP_NAME"] = app_name
-    env["WORKER_PORT_FILE"] = str(port_file)
-    if gate_file is not None:
-        env["WORKER_STARTUP_GATE_FILE"] = str(gate_file)
-    else:
-        env.pop("WORKER_STARTUP_GATE_FILE", None)
-
-    if ready_gate_file is not None:
-        env["WORKER_READY_GATE_FILE"] = str(ready_gate_file)
-    else:
-        env.pop("WORKER_READY_GATE_FILE", None)
+    env["WORKER_PORT_PATH"] = str(port_path)
+    _set_optional_path_env(env, "WORKER_STARTUP_GATE_PATH", gate_path)
+    _set_optional_path_env(env, "WORKER_READY_GATE_PATH", ready_gate_path)
 
     return subprocess.Popen(
         [sys.executable, str(WORKER_SCRIPT_PATH)],
@@ -231,30 +252,24 @@ def postgres_schema() -> Generator[tuple[str, str]]:
         _drop_schema(database_url, schema)
 
 
-@pytest.fixture(autouse=True)
-def clean_dbos_after_test() -> Generator[None]:
-    yield
-    DBOS.destroy(destroy_registry=True)
-
-
 def test_e2e_standalone_worker_subprocess_postgres(
     postgres_schema: tuple[str, str],
     tmp_path: Path,
 ) -> None:
     database_url, schema = postgres_schema
     app_name = f"e2e-worker-{uuid.uuid4().hex[:8]}"
-    port_file = tmp_path / "worker.port"
-    started_file = tmp_path / "slow.started"
+    port_path = tmp_path / "worker.port"
+    started_path = tmp_path / "slow.started"
 
     proc = _spawn_worker(
         database_url=database_url,
         schema=schema,
         app_name=app_name,
-        port_file=port_file,
+        port_path=port_path,
     )
 
     try:
-        port = _wait_for_port(port_file, proc)
+        port = _wait_for_port(port_path, proc)
         body = _wait_for_status(port, 200, proc=proc)
         assert body == {"status": "ok"}
 
@@ -280,10 +295,11 @@ def test_e2e_standalone_worker_subprocess_postgres(
                     "workflow_name": SLOW_WORKFLOW_NAME,
                     "queue_name": QUEUE_NAME,
                 },
-                str(started_file),
+                str(started_path),
                 1.5,
             )
-            _wait_for_file(started_file)
+            while not started_path.exists():
+                time.sleep(HTTP_POLL_INTERVAL_SEC)
 
             proc.send_signal(signal.SIGTERM)
             drain_body = _wait_for_status(port, 503, timeout_sec=5.0)
@@ -305,21 +321,21 @@ def test_e2e_standalone_worker_subprocess_postgres(
 
 def test_e2e_standalone_worker_startup_503_before_ready(tmp_path: Path) -> None:
     db_path = tmp_path / "startup_gate.sqlite"
-    port_file = tmp_path / "worker.port"
-    gate_file = tmp_path / "launch.gate"
-    ready_gate_file = tmp_path / "ready.gate"
+    port_path = tmp_path / "worker.port"
+    gate_path = tmp_path / "launch.gate"
+    ready_gate_path = tmp_path / "ready.gate"
 
     proc = _spawn_worker(
         database_url=f"sqlite:///{db_path}",
         schema="dbos",
         app_name="e2e-startup-gate",
-        port_file=port_file,
-        gate_file=gate_file,
-        ready_gate_file=ready_gate_file,
+        port_path=port_path,
+        gate_path=gate_path,
+        ready_gate_path=ready_gate_path,
     )
 
     try:
-        port = _wait_for_port(port_file, proc)
+        port = _wait_for_port(port_path, proc)
 
         # before DBOS.launch(), server responds 503 instead of connection refused
         startup_body = _wait_for_status(port, 503, proc=proc)
@@ -329,23 +345,20 @@ def test_e2e_standalone_worker_startup_503_before_ready(tmp_path: Path) -> None:
         }
 
         # release launch gate while ready_event stays unset after DBOS.launch()
-        gate_file.write_text("go")
-        deadline = time.monotonic() + STARTUP_TIMEOUT_SEC
-        starting_body: dict[str, str] | None = None
-        while time.monotonic() < deadline:
-            status, body = _http_get(port)
-            if status == 503 and body["reason"] == "worker starting":
-                starting_body = body
-                break
-            time.sleep(HTTP_POLL_INTERVAL_SEC)
-
+        gate_path.write_text("go")
+        starting_body = _wait_for_status(
+            port,
+            503,
+            proc=proc,
+            expected_reason="worker starting",
+        )
         assert starting_body == {
             "status": "unhealthy",
             "reason": "worker starting",
         }
 
         # release ready gate after queue registration and verify transition to 200
-        ready_gate_file.write_text("ready")
+        ready_gate_path.write_text("ready")
         ready_body = _wait_for_status(port, 200, proc=proc)
         assert ready_body == {"status": "ok"}
 
@@ -375,7 +388,9 @@ def test_e2e_postgres_listen_notify_and_polling_modes(
 
     instance = _get_dbos_instance()
     notifier_threads = [
-        t for t in instance._background_threads if t.name.endswith("(run_notifier)")
+        t
+        for t in instance._background_threads
+        if t.name.endswith(NOTIFIER_THREAD_SUFFIX)
     ]
     assert len(notifier_threads) == 1
     assert notifier_threads[0].is_alive() is True
@@ -396,20 +411,22 @@ def test_e2e_postgres_listen_notify_and_polling_modes(
 
     instance = _get_dbos_instance()
     notifier_threads = [
-        t for t in instance._background_threads if t.name.endswith("(run_notifier)")
+        t
+        for t in instance._background_threads
+        if t.name.endswith(NOTIFIER_THREAD_SUFFIX)
     ]
     assert len(notifier_threads) == 1
     notifier_threads[0].join(timeout=2.0)
     assert notifier_threads[0].is_alive() is False
 
-    with start_healthcheck_server(host="127.0.0.1", port=0) as server:
+    with start_healthcheck_server(host=LOCALHOST, port=0) as server:
         status, body = _http_get(server.port)
         assert status == 200
         assert body == {"status": "ok"}
 
         # simulate broken system DB schema while worker is running
         with instance._sys_db.engine.begin() as conn:
-            conn.execute(sa.text(f'DROP TABLE "{schema}".queues'))
+            instance._sys_db.tables.queues.drop(conn)
 
         status, body = _http_get(server.port)
         assert status == 503
@@ -432,7 +449,7 @@ def test_e2e_detects_real_dbos_queue_thread_exit(
     DBOS.launch()
     instance = _get_dbos_instance()
 
-    with start_healthcheck_server(host="127.0.0.1", port=0) as server:
+    with start_healthcheck_server(host=LOCALHOST, port=0) as server:
         status, body = _http_get(server.port)
         assert status == 200
         assert body == {"status": "ok"}
@@ -456,7 +473,7 @@ def test_e2e_detects_real_dbos_queue_thread_exit(
 
 def _reserve_closed_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
+        sock.bind((LOCALHOST, 0))
         address = sock.getsockname()
         return int(address[1])
 
@@ -479,7 +496,7 @@ def test_e2e_postgres_tcp_outage_returns_503_without_hanging(
     closed_port = _reserve_closed_port()
     unreachable_url = (
         make_url(_to_sqlalchemy_url(database_url))
-        .set(host="127.0.0.1", port=closed_port)
+        .set(host=LOCALHOST, port=closed_port)
         .render_as_string(hide_password=False)
     )
     unreachable_engine = sa.create_engine(
@@ -487,7 +504,7 @@ def test_e2e_postgres_tcp_outage_returns_503_without_hanging(
         connect_args={"connect_timeout": 1},
     )
 
-    with start_healthcheck_server(host="127.0.0.1", port=0) as server:
+    with start_healthcheck_server(host=LOCALHOST, port=0) as server:
         status, body = _http_get(server.port)
         assert status == 200
         assert body == {"status": "ok"}

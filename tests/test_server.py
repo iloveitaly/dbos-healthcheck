@@ -1,10 +1,11 @@
+"Tests for the background HTTP healthcheck server"
+
 import http.client
 import json
 import logging
 import socket
 import struct
 import threading
-from collections.abc import Generator
 from pathlib import Path
 
 import pytest
@@ -16,13 +17,18 @@ from dbos_healthcheck import (
     start_healthcheck_server,
 )
 
+LOCALHOST = "127.0.0.1"
+REQUEST_TIMEOUT_SEC = 5.0
+
 
 def _request(
     port: int,
     method: str = "GET",
     path: str = "/healthcheck",
 ) -> tuple[int, dict[str, str], bytes]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    "Send an HTTP request to the local healthcheck server and return status, headers, and body"
+
+    conn = http.client.HTTPConnection(LOCALHOST, port, timeout=REQUEST_TIMEOUT_SEC)
     try:
         conn.request(method, path)
         response = conn.getresponse()
@@ -33,20 +39,14 @@ def _request(
         conn.close()
 
 
-@pytest.fixture(autouse=True)
-def clean_dbos_after_test() -> Generator[None]:
-    yield
-    DBOS.destroy(destroy_registry=True)
-
-
 def test_server_healthy_get_and_head() -> None:
     with HealthcheckServer(
-        host="127.0.0.1",
+        host=LOCALHOST,
         port=0,
         health_check=lambda: HealthStatus(True, "ok"),
     ) as server:
         assert server.is_running is True
-        assert server.host == "127.0.0.1"
+        assert server.host == LOCALHOST
         assert server.port > 0
         assert server.path == "/healthcheck"
 
@@ -68,7 +68,7 @@ def test_server_healthy_get_and_head() -> None:
 
 def test_server_unhealthy_returns_503() -> None:
     with HealthcheckServer(
-        host="127.0.0.1",
+        host=LOCALHOST,
         port=0,
         health_check=lambda: HealthStatus(False, "dead dbos threads: ['queue']"),
     ) as server:
@@ -86,7 +86,7 @@ def test_server_unhealthy_returns_503() -> None:
 
 def test_server_unknown_path_returns_404_and_normalizes_custom_path() -> None:
     with HealthcheckServer(
-        host="127.0.0.1",
+        host=LOCALHOST,
         port=0,
         path="healthz",
         health_check=lambda: HealthStatus(True, "ok"),
@@ -103,7 +103,7 @@ def test_server_unknown_path_returns_404_and_normalizes_custom_path() -> None:
 
 def test_start_healthcheck_server_idempotent_start_and_stop() -> None:
     server = start_healthcheck_server(
-        host="127.0.0.1",
+        host=LOCALHOST,
         port=0,
         health_check=lambda: HealthStatus(True, "ok"),
     )
@@ -128,7 +128,7 @@ def test_server_full_dbos_lifecycle(tmp_path: Path) -> None:
 
     with start_healthcheck_server(
         stop_event=stop_event,
-        host="127.0.0.1",
+        host=LOCALHOST,
         port=0,
     ) as server:
         # before DBOS is initialized
@@ -176,7 +176,7 @@ def test_server_ready_event_gates_200_until_queues_registered(
     with start_healthcheck_server(
         stop_event=stop_event,
         ready_event=ready_event,
-        host="127.0.0.1",
+        host=LOCALHOST,
         port=0,
     ) as server:
         status, _, body = _request(server.port)
@@ -218,14 +218,15 @@ def test_server_suppresses_client_disconnect_without_stderr_traceback(
         if not release_handler.is_set():
             entered_handler.set()
             release_handler.wait(timeout=2.0)
+
         return HealthStatus(True, "ok")
 
     with HealthcheckServer(
-        host="127.0.0.1",
+        host=LOCALHOST,
         port=0,
         health_check=slow_or_fast_check,
     ) as server:
-        sock = socket.create_connection(("127.0.0.1", server.port), timeout=2.0)
+        sock = socket.create_connection((LOCALHOST, server.port), timeout=2.0)
         try:
             sock.sendall(
                 b"GET /healthcheck HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
@@ -259,7 +260,7 @@ def test_server_logs_lifecycle_503_at_debug_and_fault_503_at_warning(
     with (
         caplog.at_level(logging.DEBUG, logger="dbos_healthcheck.server"),
         HealthcheckServer(
-            host="127.0.0.1",
+            host=LOCALHOST,
             port=0,
             health_check=lambda: current_status,
         ) as server,

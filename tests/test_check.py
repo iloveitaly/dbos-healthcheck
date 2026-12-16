@@ -1,41 +1,20 @@
+"Unit tests for standalone DBOS worker health evaluation"
+
 import threading
 import time
-from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
 from dbos import DBOS
-from dbos._dbos import _get_dbos_instance
 from dbos._sys_db_postgres import PostgresSystemDatabase
 
 import dbos_healthcheck.check as check_module
 from dbos_healthcheck import HealthStatus, check_worker_health, is_worker_healthy
 
-
-@pytest.fixture
-def launched_dbos(tmp_path: Path) -> Generator[DBOS]:
-    db_path = tmp_path / "dbos_healthcheck_test.sqlite"
-    DBOS.destroy(destroy_registry=True)
-    DBOS(
-        config={
-            "name": "dbos-healthcheck-test",
-            "system_database_url": f"sqlite:///{db_path}",
-        }
-    )
-    DBOS.launch()
-
-    try:
-        yield _get_dbos_instance()
-    finally:
-        DBOS.destroy(destroy_registry=True)
-
-
-@pytest.fixture(autouse=True)
-def clean_dbos_after_test() -> Generator[None]:
-    yield
-    DBOS.destroy(destroy_registry=True)
+PROBE_THREAD_PREFIX = "health-probe"
+STALLED_THREAD_NAME = "stalled-probe"
 
 
 def test_unhealthy_when_stop_event_is_set() -> None:
@@ -150,7 +129,7 @@ def test_unhealthy_when_postgres_notifier_thread_dies(
 
 def test_unhealthy_when_system_database_query_fails(launched_dbos: DBOS) -> None:
     with launched_dbos._sys_db.engine.begin() as conn:
-        conn.execute(sa.text("DROP TABLE queues"))
+        launched_dbos._sys_db.tables.queues.drop(conn)
 
     status = check_worker_health()
 
@@ -235,7 +214,7 @@ def test_concurrent_probes_serialize_database_access(
 
     def tracked_connect() -> sa.Connection:
         nonlocal active_calls, max_active_calls
-        if not threading.current_thread().name.startswith("health-probe"):
+        if not threading.current_thread().name.startswith(PROBE_THREAD_PREFIX):
             return original_connect()
 
         with state_lock:
@@ -252,7 +231,7 @@ def test_concurrent_probes_serialize_database_access(
     monkeypatch.setattr(launched_dbos._sys_db.engine, "connect", tracked_connect)
 
     with ThreadPoolExecutor(
-        max_workers=4, thread_name_prefix="health-probe"
+        max_workers=4, thread_name_prefix=PROBE_THREAD_PREFIX
     ) as executor:
         results = list(executor.map(lambda _: check_worker_health(), range(4)))
 
@@ -271,9 +250,10 @@ def test_concurrent_probe_fails_fast_when_in_flight_probe_stalls(
     release_connect = threading.Event()
 
     def maybe_stalled_connect() -> sa.Connection:
-        if threading.current_thread().name == "stalled-probe":
+        if threading.current_thread().name == STALLED_THREAD_NAME:
             entered_connect.set()
             release_connect.wait(timeout=5.0)
+
         return original_connect()
 
     monkeypatch.setattr(launched_dbos._sys_db.engine, "connect", maybe_stalled_connect)
@@ -283,7 +263,10 @@ def test_concurrent_probe_fails_fast_when_in_flight_probe_stalls(
     def run_stalled_probe() -> None:
         stalled_result.append(check_worker_health())
 
-    stalled_thread = threading.Thread(target=run_stalled_probe, name="stalled-probe")
+    stalled_thread = threading.Thread(
+        target=run_stalled_probe,
+        name=STALLED_THREAD_NAME,
+    )
     stalled_thread.start()
     try:
         assert entered_connect.wait(timeout=2.0)
