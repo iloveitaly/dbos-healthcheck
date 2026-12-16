@@ -1,0 +1,9 @@
+# Local overrides for this checkout. Gitignored.
+# `just setup` copies this file to mise.local.toml when that file is missing.
+# Edit this file directly. `mise set` writes mise.toml, not mise.local.toml.
+# Host overrides are picked up by DATABASE_URL and REDIS_URL.
+
+[env]
+# LOG_LEVEL = "INFO"
+# DATABASE_HOST = "localhost"
+# REDIS_HOST = "localhost"

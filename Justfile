@@ -6,15 +6,14 @@ set script-interpreter := ["zsh", "-euo", "pipefail"]
 # Ensure gh commands never trigger an interactive pager
 export GH_PAGER := "cat"
 
-# Set up the Python environment, done automatically for you when using direnv
+# Set up the Python environment. mise creates and activates .venv when the shell is activated.
 setup:
-    [ -f .env ] || cp .env-example .env
+    [ -f mise.local.toml ] || cp mise.local.example.toml mise.local.toml
     uv venv --allow-existing && uv sync
     # Calling the CLI tool installs a .pth file into the virtualenv for nice tracebacks
     uv run beautiful-traceback
     # Keep IDE-specific rule files and ignore entries in sync with instructions.md
     if [ -f instructions.md ]; then uvx llm-ide-rules explode && uvx llm-ide-rules ignores; fi
-    @echo "activate: source ./.venv/bin/activate"
 
 
 
@@ -24,7 +23,10 @@ docker_up:
     docker compose up -d --wait
 
 docker_down:
-	docker compose down
+    docker compose down
+
+
+
 
 # Switch stale mise backends, upgrade tool versions and python dependencies, and optionally bump pyproject.toml constraints
 [script]

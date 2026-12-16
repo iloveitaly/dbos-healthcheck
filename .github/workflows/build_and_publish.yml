@@ -6,6 +6,9 @@ on:
       - master
   pull_request: {}
 
+permissions:
+  contents: read
+
 env:
   UV_HTTP_TIMEOUT: 60
   UV_HTTP_RETRIES: 5
@@ -35,7 +38,6 @@ jobs:
         with:
           bootstrap: true
           bootstrap_args: --update --yes
-      - uses: iloveitaly/github-action-direnv-load-and-mask@master
       - run: uv build
       - run: uv publish
 
@@ -74,14 +76,14 @@ jobs:
         with:
           # full history so `gitleaks git` in `just lint` can scan every commit
           fetch-depth: 0
+          persist-credentials: false
       - uses: jdx/mise-action@v5
         env:
           MISE_ENV: ci
         with:
           bootstrap: true
           bootstrap_args: --update --yes
-      - uses: iloveitaly/github-action-direnv-load-and-mask@master
-      - run: uv sync
+      - run: uv sync --locked
       - run: just lint
 
   build:
@@ -91,13 +93,14 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: jdx/mise-action@v5
         with:
           bootstrap: true
           bootstrap_args: --update --yes
-      - uses: iloveitaly/github-action-direnv-load-and-mask@master
       - run: docker compose up -d --wait
-      - run: uv sync
+      - run: uv sync --locked
 
       # `uv run` prefix is required since the venv is not activated
 
