@@ -31,14 +31,27 @@ def check_public_api() -> None:
     assert_type(DEFAULT_PATH, str)
 
     stop_event = threading.Event()
+    ready_event = threading.Event()
     status = check_worker_health(stop_event)
     assert_type(status, HealthStatus)
     assert_type(status.healthy, bool)
     assert_type(status.reason, str)
     assert_type(is_worker_healthy(stop_event), bool)
 
+    ready_status = check_worker_health(stop_event, ready_event=ready_event)
+    assert_type(ready_status, HealthStatus)
+    assert_type(is_worker_healthy(stop_event, ready_event=ready_event), bool)
+
     server = start_healthcheck_server(stop_event=stop_event)
     assert_type(server, HealthcheckServer)
+    assert_type(
+        HealthcheckServer(stop_event=stop_event, ready_event=ready_event),
+        HealthcheckServer,
+    )
+    assert_type(
+        start_healthcheck_server(stop_event=stop_event, ready_event=ready_event),
+        HealthcheckServer,
+    )
     assert_type(server.host, str)
     assert_type(server.port, int)
     assert_type(server.path, str)

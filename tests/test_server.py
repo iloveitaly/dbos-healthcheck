@@ -1,5 +1,8 @@
 import http.client
 import json
+import logging
+import socket
+import struct
 import threading
 from collections.abc import Generator
 from pathlib import Path
@@ -161,3 +164,128 @@ def test_server_full_dbos_lifecycle(tmp_path: Path) -> None:
         status, _, body = _request(server.port)
         assert status == 503
         assert json.loads(body)["reason"] == "dbos not initialized"
+
+
+def test_server_ready_event_gates_200_until_queues_registered(
+    tmp_path: Path,
+) -> None:
+    stop_event = threading.Event()
+    ready_event = threading.Event()
+    db_path = tmp_path / "ready_gate.sqlite"
+
+    with start_healthcheck_server(
+        stop_event=stop_event,
+        ready_event=ready_event,
+        host="127.0.0.1",
+        port=0,
+    ) as server:
+        status, _, body = _request(server.port)
+        assert status == 503
+        assert json.loads(body)["reason"] == "dbos not initialized"
+
+        DBOS(
+            config={
+                "name": "dbos-healthcheck-ready-gate",
+                "system_database_url": f"sqlite:///{db_path}",
+            }
+        )
+        DBOS.launch()
+
+        status, _, body = _request(server.port)
+        assert status == 503
+        assert json.loads(body)["reason"] == "worker starting"
+
+        DBOS.register_queue("jobs")
+        ready_event.set()
+
+        status, _, body = _request(server.port)
+        assert status == 200
+        assert json.loads(body) == {"status": "ok"}
+
+        stop_event.set()
+        status, _, body = _request(server.port)
+        assert status == 503
+        assert json.loads(body)["reason"] == "shutting down"
+
+
+def test_server_suppresses_client_disconnect_without_stderr_traceback(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    entered_handler = threading.Event()
+    release_handler = threading.Event()
+
+    def slow_or_fast_check() -> HealthStatus:
+        if not release_handler.is_set():
+            entered_handler.set()
+            release_handler.wait(timeout=2.0)
+        return HealthStatus(True, "ok")
+
+    with HealthcheckServer(
+        host="127.0.0.1",
+        port=0,
+        health_check=slow_or_fast_check,
+    ) as server:
+        sock = socket.create_connection(("127.0.0.1", server.port), timeout=2.0)
+        try:
+            sock.sendall(
+                b"GET /healthcheck HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            assert entered_handler.wait(timeout=2.0)
+            # force TCP RST on close so wfile.write raises BrokenPipeError or ConnectionResetError
+            sock.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_LINGER,
+                struct.pack("ii", 1, 0),
+            )
+        finally:
+            sock.close()
+
+        release_handler.set()
+
+        # server remains healthy for subsequent clients and does not dump a traceback to stderr
+        status, _, body = _request(server.port)
+        assert status == 200
+        assert json.loads(body) == {"status": "ok"}
+
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+
+
+def test_server_logs_lifecycle_503_at_debug_and_fault_503_at_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    current_status = HealthStatus(False, "worker starting")
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="dbos_healthcheck.server"),
+        HealthcheckServer(
+            host="127.0.0.1",
+            port=0,
+            health_check=lambda: current_status,
+        ) as server,
+    ):
+        status_starting, _, _ = _request(server.port)
+        assert status_starting == 503
+
+        current_status = HealthStatus(False, "shutting down")
+        status_shutting_down, _, _ = _request(server.port)
+        assert status_shutting_down == 503
+
+        current_status = HealthStatus(False, "database check failed: boom")
+        status_fault, _, _ = _request(server.port)
+        assert status_fault == 503
+
+    warning_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    debug_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+    ]
+
+    assert warning_messages == ["dbos worker unhealthy: database check failed: boom"]
+    assert "dbos worker not ready: worker starting" in debug_messages
+    assert "dbos worker not ready: shutting down" in debug_messages

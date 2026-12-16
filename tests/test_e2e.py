@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -192,6 +193,7 @@ def _spawn_worker(
     app_name: str,
     port_file: Path,
     gate_file: Path | None = None,
+    ready_gate_file: Path | None = None,
 ) -> subprocess.Popen[str]:
     env = dict(os.environ)
     env["WORKER_DATABASE_URL"] = database_url
@@ -202,6 +204,11 @@ def _spawn_worker(
         env["WORKER_STARTUP_GATE_FILE"] = str(gate_file)
     else:
         env.pop("WORKER_STARTUP_GATE_FILE", None)
+
+    if ready_gate_file is not None:
+        env["WORKER_READY_GATE_FILE"] = str(ready_gate_file)
+    else:
+        env.pop("WORKER_READY_GATE_FILE", None)
 
     return subprocess.Popen(
         [sys.executable, str(WORKER_SCRIPT_PATH)],
@@ -300,6 +307,7 @@ def test_e2e_standalone_worker_startup_503_before_ready(tmp_path: Path) -> None:
     db_path = tmp_path / "startup_gate.sqlite"
     port_file = tmp_path / "worker.port"
     gate_file = tmp_path / "launch.gate"
+    ready_gate_file = tmp_path / "ready.gate"
 
     proc = _spawn_worker(
         database_url=f"sqlite:///{db_path}",
@@ -307,6 +315,7 @@ def test_e2e_standalone_worker_startup_503_before_ready(tmp_path: Path) -> None:
         app_name="e2e-startup-gate",
         port_file=port_file,
         gate_file=gate_file,
+        ready_gate_file=ready_gate_file,
     )
 
     try:
@@ -319,8 +328,24 @@ def test_e2e_standalone_worker_startup_503_before_ready(tmp_path: Path) -> None:
             "reason": "dbos not initialized",
         }
 
-        # release startup gate and verify transition to 200
+        # release launch gate while ready_event stays unset after DBOS.launch()
         gate_file.write_text("go")
+        deadline = time.monotonic() + STARTUP_TIMEOUT_SEC
+        starting_body: dict[str, str] | None = None
+        while time.monotonic() < deadline:
+            status, body = _http_get(port)
+            if status == 503 and body["reason"] == "worker starting":
+                starting_body = body
+                break
+            time.sleep(HTTP_POLL_INTERVAL_SEC)
+
+        assert starting_body == {
+            "status": "unhealthy",
+            "reason": "worker starting",
+        }
+
+        # release ready gate after queue registration and verify transition to 200
+        ready_gate_file.write_text("ready")
         ready_body = _wait_for_status(port, 200, proc=proc)
         assert ready_body == {"status": "ok"}
 
@@ -427,3 +452,60 @@ def test_e2e_detects_real_dbos_queue_thread_exit(
         assert status == 503
         assert body["status"] == "unhealthy"
         assert "queue_thread" in body["reason"]
+
+
+def _reserve_closed_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        address = sock.getsockname()
+        return int(address[1])
+
+
+def test_e2e_postgres_tcp_outage_returns_503_without_hanging(
+    postgres_schema: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_url, schema = postgres_schema
+
+    DBOS(
+        config={
+            "name": "e2e-pg-tcp-outage",
+            "system_database_url": database_url,
+            "dbos_system_schema": schema,
+        }
+    )
+    DBOS.launch()
+    instance = _get_dbos_instance()
+    closed_port = _reserve_closed_port()
+    unreachable_url = (
+        make_url(_to_sqlalchemy_url(database_url))
+        .set(host="127.0.0.1", port=closed_port)
+        .render_as_string(hide_password=False)
+    )
+    unreachable_engine = sa.create_engine(
+        unreachable_url,
+        connect_args={"connect_timeout": 1},
+    )
+
+    with start_healthcheck_server(host="127.0.0.1", port=0) as server:
+        status, body = _http_get(server.port)
+        assert status == 200
+        assert body == {"status": "ok"}
+
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(instance._sys_db, "engine", unreachable_engine)
+                started = time.monotonic()
+                status, body = _http_get(server.port)
+                elapsed_sec = time.monotonic() - started
+        finally:
+            unreachable_engine.dispose()
+
+        assert status == 503
+        assert body["status"] == "unhealthy"
+        assert body["reason"].startswith("database check failed:")
+        assert elapsed_sec < 3.0
+
+        status, body = _http_get(server.port)
+        assert status == 200
+        assert body == {"status": "ok"}

@@ -8,7 +8,7 @@ from types import TracebackType
 from typing import Self, override
 from urllib.parse import urlsplit
 
-from .check import HealthStatus, check_worker_health
+from .check import EXPECTED_LIFECYCLE_REASONS, HealthStatus, check_worker_health
 
 DEFAULT_HOST: str = "0.0.0.0"
 DEFAULT_PORT: int = 9000
@@ -56,7 +56,11 @@ def _make_handler_class(
                 )
                 return
 
-            log.warning("dbos worker unhealthy: %s", status.reason)
+            if status.reason in EXPECTED_LIFECYCLE_REASONS:
+                log.debug("dbos worker not ready: %s", status.reason)
+            else:
+                log.warning("dbos worker unhealthy: %s", status.reason)
+
             self._send_json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"status": "unhealthy", "reason": status.reason},
@@ -71,14 +75,17 @@ def _make_handler_class(
             include_body: bool,
         ) -> None:
             body = json.dumps(payload).encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
+            try:
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
 
-            if include_body:
-                self.wfile.write(body)
+                if include_body:
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                log.debug("healthcheck client disconnected before response completed")
 
         @override
         def log_message(self, format: str, *args: object) -> None:
@@ -100,6 +107,7 @@ class HealthcheckServer:
         self,
         *,
         stop_event: threading.Event | None = None,
+        ready_event: threading.Event | None = None,
         host: str = DEFAULT_HOST,
         port: int = DEFAULT_PORT,
         path: str = DEFAULT_PATH,
@@ -111,7 +119,7 @@ class HealthcheckServer:
         self._health_check = (
             health_check
             if health_check is not None
-            else lambda: check_worker_health(stop_event)
+            else lambda: check_worker_health(stop_event, ready_event=ready_event)
         )
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -192,6 +200,7 @@ class HealthcheckServer:
 def start_healthcheck_server(
     *,
     stop_event: threading.Event | None = None,
+    ready_event: threading.Event | None = None,
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     path: str = DEFAULT_PATH,
@@ -203,6 +212,7 @@ def start_healthcheck_server(
 
     return HealthcheckServer(
         stop_event=stop_event,
+        ready_event=ready_event,
         host=host,
         port=port,
         path=path,

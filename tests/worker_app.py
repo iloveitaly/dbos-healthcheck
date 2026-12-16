@@ -43,6 +43,7 @@ def _wait_for_gate_file(gate_path: Path, stop_event: threading.Event) -> None:
 
 def run_worker() -> None:
     stop_event = threading.Event()
+    ready_event = threading.Event()
 
     def request_shutdown(_signum: int, _frame: FrameType | None) -> None:
         stop_event.set()
@@ -55,9 +56,11 @@ def run_worker() -> None:
     app_name = os.environ.get("WORKER_APP_NAME", "dbos-healthcheck-e2e")
     port_file = Path(os.environ["WORKER_PORT_FILE"])
     gate_file_env = os.environ.get("WORKER_STARTUP_GATE_FILE")
+    ready_gate_file_env = os.environ.get("WORKER_READY_GATE_FILE")
 
     with start_healthcheck_server(
         stop_event=stop_event,
+        ready_event=ready_event,
         host="127.0.0.1",
         port=0,
     ) as server:
@@ -77,9 +80,14 @@ def run_worker() -> None:
         }
         DBOS(config=config)
         DBOS.launch()
-        DBOS.register_queue(QUEUE_NAME, polling_interval_sec=0.05)
-
         try:
+            if ready_gate_file_env is not None:
+                _wait_for_gate_file(Path(ready_gate_file_env), stop_event)
+                if stop_event.is_set():
+                    return
+
+            DBOS.register_queue(QUEUE_NAME, polling_interval_sec=0.05)
+            ready_event.set()
             stop_event.wait()
         finally:
             DBOS.destroy(workflow_completion_timeout_sec=SHUTDOWN_TIMEOUT_SEC)
