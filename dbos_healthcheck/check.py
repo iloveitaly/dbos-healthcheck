@@ -1,3 +1,5 @@
+"Health evaluation for standalone DBOS background workers"
+
 import hashlib
 import inspect
 import threading
@@ -22,14 +24,24 @@ CORE_THREAD_MARKERS: tuple[str, ...] = (
 )
 POSTGRES_STATEMENT_TIMEOUT_SQL = "SET LOCAL statement_timeout = '3000ms'"
 DB_CHECK_LOCK_TIMEOUT_SEC = 3.0
+
+REASON_OK = "ok"
+REASON_SHUTTING_DOWN = "shutting down"
+REASON_DBOS_NOT_INITIALIZED = "dbos not initialized"
+REASON_DBOS_SHUTTING_DOWN = "dbos shutting down"
+REASON_DBOS_NOT_LAUNCHED = "dbos not launched"
+REASON_THREADS_NOT_STARTED = "dbos background threads not started"
+REASON_WORKER_STARTING = "worker starting"
+PROBE_LOCK_TIMEOUT_MESSAGE = "timed out waiting for in-flight probe"
+
 EXPECTED_LIFECYCLE_REASONS: frozenset[str] = frozenset(
     {
-        "shutting down",
-        "dbos not initialized",
-        "dbos shutting down",
-        "dbos not launched",
-        "dbos background threads not started",
-        "worker starting",
+        REASON_SHUTTING_DOWN,
+        REASON_DBOS_NOT_INITIALIZED,
+        REASON_DBOS_SHUTTING_DOWN,
+        REASON_DBOS_NOT_LAUNCHED,
+        REASON_THREADS_NOT_STARTED,
+        REASON_WORKER_STARTING,
     }
 )
 
@@ -43,34 +55,47 @@ def hash_function_code(func: Callable[..., object]) -> str:
     return hashlib.sha256(source.encode()).hexdigest()
 
 
-# assert against upstream DBOS internals at import time so upgrades re-verify thread/state invariants
-# https://github.com/dbos-inc/dbos-transact-py/blob/3.8.0/dbos/_dbos.py#L1106
-assert (
-    _launch_hash := hash_function_code(DBOS._launch)
-) == "33747f764ab0de69f258376cf75c7bf8e40f360d908fc68c022d366eda486e70", (
-    f"DBOS._launch changed ({_launch_hash}); re-verify _launched and CORE_THREAD_MARKERS"
-)
+def assert_dbos_internals_unchanged() -> None:
+    "Verify upstream DBOS methods inspected by health checks match expected source hashes"
 
-# https://github.com/dbos-inc/dbos-transact-py/blob/3.8.0/dbos/_dbos.py#L1476
-assert (
-    _destroy_hash := hash_function_code(DBOS._destroy)
-) == "228f01cecf734f9e96f25f9cf004a330d54b4b196e11190460720bb1ed89b6eb", (
-    f"DBOS._destroy changed ({_destroy_hash}); re-verify _initialized and _background_threads cleanup"
-)
+    # https://github.com/dbos-inc/dbos-transact-py/blob/3.8.0/dbos/_dbos.py#L1106
+    assert (
+        hash_function_code(DBOS._launch)
+        == "33747f764ab0de69f258376cf75c7bf8e40f360d908fc68c022d366eda486e70"
+    ), (
+        f"DBOS._launch changed ({hash_function_code(DBOS._launch)}); "
+        "re-verify _launched and CORE_THREAD_MARKERS"
+    )
 
-# https://github.com/dbos-inc/dbos-transact-py/blob/3.8.0/dbos/_sys_db_postgres.py#L549
-assert (
-    _notifier_hash := hash_function_code(PostgresSystemDatabase.run_notifier)
-) == "ea81026a61f702abc7bab79dfddd210beacd233a44fb5d2ed4f0b83792aad50b", (
-    f"PostgresSystemDatabase.run_notifier changed ({_notifier_hash}); re-verify use_listen_notify and NOTIFIER_THREAD_SUFFIX"
-)
+    # https://github.com/dbos-inc/dbos-transact-py/blob/3.8.0/dbos/_dbos.py#L1476
+    assert (
+        hash_function_code(DBOS._destroy)
+        == "228f01cecf734f9e96f25f9cf004a330d54b4b196e11190460720bb1ed89b6eb"
+    ), (
+        f"DBOS._destroy changed ({hash_function_code(DBOS._destroy)}); "
+        "re-verify _initialized and _background_threads cleanup"
+    )
 
-# https://github.com/dbos-inc/dbos-transact-py/blob/3.8.0/dbos/_event_loop.py#L32
-assert (
-    _event_loop_hash := hash_function_code(BackgroundEventLoop.start)
-) == "ed4ae7b8111dbb7a078cceb4aeec8bf75bfdd9aea1e996290957feac533a9d73", (
-    f"BackgroundEventLoop.start changed ({_event_loop_hash}); re-verify _background_event_loop._thread"
-)
+    # https://github.com/dbos-inc/dbos-transact-py/blob/3.8.0/dbos/_sys_db_postgres.py#L549
+    assert (
+        hash_function_code(PostgresSystemDatabase.run_notifier)
+        == "ea81026a61f702abc7bab79dfddd210beacd233a44fb5d2ed4f0b83792aad50b"
+    ), (
+        f"PostgresSystemDatabase.run_notifier changed ({hash_function_code(PostgresSystemDatabase.run_notifier)}); "
+        "re-verify use_listen_notify and NOTIFIER_THREAD_SUFFIX"
+    )
+
+    # https://github.com/dbos-inc/dbos-transact-py/blob/3.8.0/dbos/_event_loop.py#L32
+    assert (
+        hash_function_code(BackgroundEventLoop.start)
+        == "ed4ae7b8111dbb7a078cceb4aeec8bf75bfdd9aea1e996290957feac533a9d73"
+    ), (
+        f"BackgroundEventLoop.start changed ({hash_function_code(BackgroundEventLoop.start)}); "
+        "re-verify _background_event_loop._thread"
+    )
+
+
+assert_dbos_internals_unchanged()
 
 
 class HealthStatus(NamedTuple):
@@ -84,6 +109,8 @@ def _is_notifier_expected_alive(instance: DBOS) -> bool:
 
 
 def _dead_background_threads(instance: DBOS) -> list[str]:
+    "Return names of DBOS background threads that have unexpectedly exited"
+
     expect_notifier = _is_notifier_expected_alive(instance)
     dead: list[str] = []
 
@@ -120,14 +147,16 @@ def _has_all_core_threads(instance: DBOS) -> bool:
     )
 
 
-def _probe_system_database(instance: DBOS) -> bool:
+def _probe_system_database(instance: DBOS) -> None:
+    "Execute a bounded SELECT 1 against the DBOS queues table under the probe lock"
+
     sys_db = instance._sys_db
     engine = sys_db.engine
     queues_table = sys_db.tables.queues
 
     # bound lock wait so a stalled TCP connect does not pile up request handler threads
     if not _db_check_lock.acquire(timeout=DB_CHECK_LOCK_TIMEOUT_SEC):
-        return False
+        raise TimeoutError(PROBE_LOCK_TIMEOUT_MESSAGE)
 
     try:
         with engine.connect() as conn:
@@ -139,7 +168,26 @@ def _probe_system_database(instance: DBOS) -> bool:
     finally:
         _db_check_lock.release()
 
-    return True
+
+def _check_dbos_runtime_state(instance: DBOS) -> HealthStatus | None:
+    "Check DBOS initialization, launch state, and background thread liveness"
+
+    # _destroy() clears _initialized immediately while waiting for in-flight workflows to drain
+    if not instance._initialized:
+        return HealthStatus(False, REASON_DBOS_SHUTTING_DOWN)
+
+    if not instance._launched:
+        return HealthStatus(False, REASON_DBOS_NOT_LAUNCHED)
+
+    # _launch() flips _launched before running migrations or spawning threads
+    if not _has_all_core_threads(instance):
+        return HealthStatus(False, REASON_THREADS_NOT_STARTED)
+
+    dead = _dead_background_threads(instance)
+    if dead:
+        return HealthStatus(False, f"dead dbos threads: {dead}")
+
+    return None
 
 
 def check_worker_health(
@@ -155,44 +203,29 @@ def check_worker_health(
     """
 
     if stop_event is not None and stop_event.is_set():
-        return HealthStatus(False, "shutting down")
+        return HealthStatus(False, REASON_SHUTTING_DOWN)
 
     try:
         # DBOS does not expose a public accessor for the active instance or its background threads
         instance = _get_dbos_instance()
     except DBOSException:
-        return HealthStatus(False, "dbos not initialized")
+        return HealthStatus(False, REASON_DBOS_NOT_INITIALIZED)
 
     try:
-        # _destroy() clears _initialized immediately while waiting for in-flight workflows to drain
-        if not instance._initialized:
-            return HealthStatus(False, "dbos shutting down")
-
-        if not instance._launched:
-            return HealthStatus(False, "dbos not launched")
-
-        # _launch() flips _launched before running migrations or spawning threads
-        if not _has_all_core_threads(instance):
-            return HealthStatus(False, "dbos background threads not started")
-
-        dead = _dead_background_threads(instance)
-        if dead:
-            return HealthStatus(False, f"dead dbos threads: {dead}")
+        unhealthy_state = _check_dbos_runtime_state(instance)
+        if unhealthy_state is not None:
+            return unhealthy_state
 
         if ready_event is not None and not ready_event.is_set():
-            return HealthStatus(False, "worker starting")
+            return HealthStatus(False, REASON_WORKER_STARTING)
 
-        if not _probe_system_database(instance):
-            return HealthStatus(
-                False,
-                "database check failed: timed out waiting for in-flight probe",
-            )
+        _probe_system_database(instance)
     except AttributeError as exc:
         return HealthStatus(False, f"dbos internal check failed: {exc}")
     except (DBOSException, SQLAlchemyError, OSError) as exc:
         return HealthStatus(False, f"database check failed: {exc}")
 
-    return HealthStatus(True, "ok")
+    return HealthStatus(True, REASON_OK)
 
 
 def is_worker_healthy(
