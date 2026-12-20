@@ -68,10 +68,11 @@ def assert_dbos_internals_unchanged() -> None:
     )
 
     # https://github.com/dbos-inc/dbos-transact-py/blob/3.8.0/dbos/_dbos.py#L1476
-    assert (
-        hash_function_code(DBOS._destroy)
-        == "228f01cecf734f9e96f25f9cf004a330d54b4b196e11190460720bb1ed89b6eb"
-    ), (
+    # https://github.com/dbos-inc/dbos-transact-py/blob/3.9.0/dbos/_dbos.py#L1478
+    assert hash_function_code(DBOS._destroy) in {
+        "228f01cecf734f9e96f25f9cf004a330d54b4b196e11190460720bb1ed89b6eb",
+        "91df1df92a3816f52bf01e9ef6b430cfbbfef6b9f1e1e5347a18b5b254899ad2",
+    }, (
         f"DBOS._destroy changed ({hash_function_code(DBOS._destroy)}); "
         "re-verify _initialized and _background_threads cleanup"
     )
